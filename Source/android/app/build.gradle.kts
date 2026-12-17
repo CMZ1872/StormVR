@@ -56,7 +56,7 @@ val downloadHandModel by tasks.registering {
         val tmp = layout.buildDirectory.file("tmp/hand_landmarker.task.part").get().asFile
         try {
             tmp.parentFile.mkdirs()
-            java.net.URL(url).openStream().use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
+            uri(url).toURL().openStream().use { input -> tmp.outputStream().use { output -> input.copyTo(output) } }
             if (tmp.length() < 1_000_000L) throw GradleException("arquivo incompleto")
             handModel.parentFile.mkdirs()
             tmp.copyTo(handModel, overwrite = true)
