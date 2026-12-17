@@ -70,9 +70,6 @@ class VrRoomActivity : Activity() {
     companion object {
         const val EXTRA_TRACK_ONLY = "trackonly"
 
-        private const val DESKTOP_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-                "Chrome/124.0.0.0 Safari/537.36"
         /** Largura da página em pixels CSS (menor = zoom maior). */
         private val WIDTHS = intArrayOf(960, 1100, 1280, 1440, 1600, 1920)
         private const val HOOK_JS = "(function(){if(window.__vrHook)return;window.__vrHook=1;" +
@@ -100,6 +97,7 @@ class VrRoomActivity : Activity() {
     private var vd: VirtualDisplay? = null
     private var pres: Presentation? = null
     private var web: WebView? = null
+    private var browserHelper: VrBrowser? = null
     private var browserDpi = 0
     @Volatile private var texSurface: Surface? = null
     private var widthIdx = 2
@@ -192,6 +190,7 @@ class VrRoomActivity : Activity() {
         if (state.handSource == 1) state.handsOn = true                     // as bolinhas usam o mesmo pipeline de câmera das mãos
         state.imuPos = p.getBoolean("imupos", true)
         state.handMaxFps = p.getInt("handfps", 30).coerceIn(10, 60)
+        state.swapTrackedHands = p.getBoolean("hswap", false)
         state.scrAz = p.getFloat("scraz", 0f).coerceIn(-180f, 180f)
         state.scrEl = p.getFloat("screl", 0f).coerceIn(-80f, 80f)
         state.scrYaw = p.getFloat("scryaw", 0f).coerceIn(-180f, 180f)
@@ -222,6 +221,7 @@ class VrRoomActivity : Activity() {
             .putFloat("dscrw", state.dotsScreenW).putFloat("dscrh", state.dotsScreenH)
             .putBoolean("imupos", state.imuPos)
             .putInt("handfps", state.handMaxFps)
+            .putBoolean("hswap", state.swapTrackedHands)
             .putFloat("scraz", state.scrAz).putFloat("screl", state.scrEl)
             .putFloat("scryaw", state.scrYaw).putFloat("scrpitch", state.scrPitch).putFloat("scrroll", state.scrRoll)
             .apply()
@@ -429,6 +429,12 @@ class VrRoomActivity : Activity() {
             isChecked = false
             setTextColor(Color.WHITE)
             setOnCheckedChangeListener { _, c -> state.twoHands = c }
+        }
+        val swapHandsBox = CheckBox(this).apply {
+            text = "Inverter mãos (marque se a mão esquerda aparece como direita)"
+            isChecked = state.swapTrackedHands
+            setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { _, c -> state.swapTrackedHands = c; savePrefs() }
         }
         val liteBox = CheckBox(this).apply {
             text = "Modo leve (menos detalhes e resolução, mais FPS)"
@@ -651,6 +657,7 @@ class VrRoomActivity : Activity() {
             addView(com.stormvr.app.ExtrasUi.build(this@VrRoomActivity))
             addView(hlaserBox)
             addView(twoBox)
+            addView(swapHandsBox)
             addView(TextView(this@VrRoomActivity).apply {
                 text = "3DoF/6DoF e controles Bluetooth: escolha na tela inicial do StormVR."
                 textSize = 12f; setTextColor(Color.GRAY)
@@ -819,13 +826,16 @@ class VrRoomActivity : Activity() {
                 mediaPlaybackRequiresUserGesture = false
                 useWideViewPort = false
                 loadWithOverviewMode = false
-                userAgentString = DESKTOP_UA
                 setSupportZoom(true)                  // pinça com dois controles/dedos dá zoom na página
                 builtInZoomControls = true
                 displayZoomControls = false
             }
             w.setBackgroundColor(Color.WHITE)
-            w.webChromeClient = WebChromeClient()
+            val box = FrameLayout(p.context)
+            box.addView(w, FrameLayout.LayoutParams(-1, -1))
+            val vb = VrBrowser(this, w, box)
+            vb.applySettings()                        // user agent atual, cookies, pop-ups, downloads
+            w.webChromeClient = vb.chromeClient()     // tela cheia de vídeo e DRM
             w.addJavascriptInterface(object {
                 @JavascriptInterface
                 fun onFocus(editable: Boolean) {
@@ -847,9 +857,15 @@ class VrRoomActivity : Activity() {
                     currentUrl = url
                     view.evaluateJavascript(HOOK_JS, null)
                 }
+
+                // links intent://, market://, whatsapp:// etc.: antes davam ERR_UNKNOWN_URL_SCHEME
+                override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean =
+                    vb.overrideUrl(view, request.url.toString())
+
+                override fun onReceivedError(view: WebView, request: android.webkit.WebResourceRequest, error: android.webkit.WebResourceError) =
+                    vb.onMainFrameError(view, request, error)
             }
-            val box = FrameLayout(p.context)
-            box.addView(w, FrameLayout.LayoutParams(-1, -1))
+            browserHelper = vb
             val home = TvHome(p.context) { app -> showTv(app) }
             box.addView(home, FrameLayout.LayoutParams(-1, -1))
             val moon = MoonlightPane(p.context, this)
@@ -891,6 +907,8 @@ class VrRoomActivity : Activity() {
         try { tvMoon?.close() } catch (_: Exception) {}
         tvBox = null; tvHome = null; tvMoon = null; tvSaber = null; tvHomeBtn = null; tvApps = null
         try { pres?.dismiss() } catch (_: Exception) {}
+        try { browserHelper?.exitFullscreen() } catch (_: Exception) {}
+        browserHelper = null
         try { web?.destroy() } catch (_: Exception) {}
         try { vd?.release() } catch (_: Exception) {}
         pres = null
@@ -1019,17 +1037,39 @@ class VrRoomActivity : Activity() {
                 arSession = sess
                 renderer.arSession = sess
             }
+            camFeed?.stop()                                   // a câmera só pode ter um dono: o ARCore assume
             applyFocus(sess)
             sess.resume()
             renderer.arRunning = true
             state.arState = 1
             startHands()
         } catch (e: Exception) {
+            val hadSix = state.sixDof || state.passthrough
             state.sixDof = false
-            state.handsOn = false
             state.passthrough = false
             state.arState = 0
-            toast("6DoF/mãos/câmera indisponíveis (${e.javaClass.simpleName}). Usando só rotação.")
+            renderer.arRunning = false
+            // Sem ARCore (aparelho não suportado, não instalado, falhou): as MÃOS ainda funcionam pela câmera comum (Camera2)
+            if (state.handsOn && startCameraHands()) {
+                toast("ARCore indisponível (${e.javaClass.simpleName}): mãos pela câmera comum" + (if (hadSix) ", sem 6DoF/modo câmera." else "."))
+            } else {
+                state.handsOn = false
+                toast("6DoF/mãos/câmera indisponíveis (${e.javaClass.simpleName}). Usando só rotação.")
+            }
+        }
+    }
+
+    // mãos sem ARCore: câmera traseira pela Camera2
+    private var camFeed: CameraFeed? = null
+
+    private fun startCameraHands(): Boolean {
+        return try {
+            startHands()
+            val f = camFeed ?: CameraFeed(this, state, renderer) { tracker }.also { camFeed = it }
+            f.start()
+            f.running
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -1092,6 +1132,7 @@ class VrRoomActivity : Activity() {
     }
 
     private fun stopAr() {
+        camFeed?.stop()
         stopHands()
         renderer.arRunning = false
         state.arState = 0
@@ -1436,7 +1477,8 @@ class VrRoomActivity : Activity() {
     private fun refreshStatus(now: Long) {
         if (!state.handsOn || now - lastHud < 250) return
         lastHud = now
-        val ar = when (state.arState) {
+        val cf = camFeed
+        val ar = if (cf != null && cf.running) "sem ARCore — câmera comum: ${cf.status}" else when (state.arState) {
             0 -> "desligado"
             1 -> "sem rastreio de posição (mãos funcionam)"
             else -> "rastreando"
@@ -2126,7 +2168,8 @@ class VrRoomActivity : Activity() {
         ui.tbFlash = id
         tbFlashUntil = SystemClock.uptimeMillis() + 130
         when (id) {
-            VrUi.B_BACK -> if (tvApp == TvApp.BROWSER) web?.let { if (it.canGoBack()) it.goBack() } else if (tvApp != TvApp.HOME) showTv(TvApp.HOME)
+            VrUi.B_BACK -> if (browserHelper?.exitFullscreen() == true) Unit
+                else if (tvApp == TvApp.BROWSER) web?.let { if (it.canGoBack()) it.goBack() } else if (tvApp != TvApp.HOME) showTv(TvApp.HOME)
             VrUi.B_FWD -> web?.let { if (it.canGoForward()) it.goForward() }
             VrUi.B_RELOAD -> web?.reload()
             VrUi.B_HOME -> { if (tvApp != TvApp.BROWSER) showTv(TvApp.BROWSER); web?.loadUrl(homeUrl) }       // Início = página inicial do navegador
@@ -2196,7 +2239,7 @@ class VrRoomActivity : Activity() {
             PadBtn.A -> if (first && kb) { if (ui.kbFocus >= 0) pressKey(ui.kbFocus) else enterKey() }
             PadBtn.X -> if (kb) { if (down) backspace() } else if (first) web?.reload()
             PadBtn.Y -> if (first) { if (kb) typeText(" ") else state.recenter = true }
-            PadBtn.B -> if (first) { if (kb) showKeyboard(false) else web?.let { if (it.canGoBack()) it.goBack() } }
+            PadBtn.B -> if (first) { if (kb) showKeyboard(false) else if (browserHelper?.exitFullscreen() != true) web?.let { if (it.canGoBack()) it.goBack() } }
             PadBtn.START -> if (first) { if (kb) enterKey() else state.stereo = !state.stereo }
             PadBtn.SELECT -> if (first) { if (kb) showKeyboard(false) else exitVr() }
             PadBtn.L1 -> if (down) scrollPage(true)
@@ -2211,6 +2254,7 @@ class VrRoomActivity : Activity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (vrMode && com.stormvr.app.JoyCon.handleMotion(ev)) return true      // Joy-Con com giroscópio = controle VR, não gamepad
         if (vrMode &&
             (ev.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
             ev.action == MotionEvent.ACTION_MOVE
@@ -2261,6 +2305,7 @@ class VrRoomActivity : Activity() {
 
     override fun dispatchKeyEvent(e0: KeyEvent): Boolean {
         if (!vrMode) return super.dispatchKeyEvent(e0)
+        if (com.stormvr.app.JoyCon.handleKey(e0)) return true                    // botões do Joy-Con viram botões do controle (ControllerHub)
         val e = GamepadMap.translate(e0) ?: return true      // mapeamento do gamepad (tela "Mapear gamepad")
         val down = e.action == KeyEvent.ACTION_DOWN
         val first = down && e.repeatCount == 0

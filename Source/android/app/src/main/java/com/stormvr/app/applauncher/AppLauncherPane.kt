@@ -38,9 +38,10 @@ class AppLauncherPane(
 
     private enum class Tab { APPS, WINDOWS, LIVE, REPORT }
 
-    private val intro = "Nenhum teste executado ainda.\n\n" +
-        "“Abrir em janela 3D” TENTA abrir o app num display virtual do StormVR usando só APIs públicas do Android (sem root).\n" +
-        "“Abrir com root” usa um helper root (su): o app abre no display virtual, aparece na aba “Ao vivo” e aceita toque.\n" +
+    private val intro = "Nenhum app aberto ainda.\n\n" +
+        "Para abrir outros apps DENTRO do StormVR o Android exige Shizuku (sem root) ou root. Com um deles ativo, os dois botões " +
+        "abrem o app na aba “Ao vivo”, que aceita toque. Sem eles, “Janela 3D” só testa e o Android bloqueia quase todos os apps.\n\n" +
+        PrivilegeHelp.STEPS.joinToString("\n") + "\n\n" +
         "O relatório mostra, passo a passo, o que o sistema respondeu. Nada é simulado: se o Android bloquear, o motivo aparece aqui."
 
     private val unit: Float = minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels).toFloat()
@@ -337,11 +338,13 @@ class AppLauncherPane(
     private fun minimizeLive() { if (liveFull) { liveFull = false; applyFull() }; setTab(Tab.APPS) }
     private fun closeLive() { launcher.closeActive(); if (liveFull) { liveFull = false; applyFull() }; setTab(Tab.APPS) }
 
-    private fun openApp(app: AppEntry, root: Boolean) {
+    private fun openApp(app: AppEntry, full: Boolean) {
         liveTitle.text = app.label
-        if (root) {
+        // "Janela 3D" antes SEMPRE usava o caminho sem privilégio, que o Android bloqueia para quase todos os apps
+        // ("o Android não deixou iniciar"). Agora, com Shizuku/root disponível, os dois botões usam o caminho que funciona.
+        if (full || launcher.privilegedAvailable()) {
             launcher.openRoot(app)
-            if (!liveFull) { liveFull = true; applyFull() }      // o app toma a telona inteira; ─ minimiza, ⤡ volta ao modo com cabeçalho, ✕ fecha
+            if (full && !liveFull) { liveFull = true; applyFull() }   // o app toma a telona inteira; ─ minimiza, ⤡ volta ao modo com cabeçalho, ✕ fecha
             setTab(Tab.LIVE)                 // a aba visível cria a superfície; só então o helper abre o app
         } else {
             launcher.open(app)

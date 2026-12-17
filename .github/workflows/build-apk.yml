@@ -1,0 +1,64 @@
+# Compila o APK do StormVR Mod na nuvem do GitHub (nada para instalar no PC)
+# e publica em "Releases" para baixar direto pelo celular.
+# Roda sozinho a cada envio para a branch main, ou à mão em Actions › Gerar APK › Run workflow.
+name: Gerar APK
+
+on:
+  push:
+    branches: [main]
+    paths: ["Source/android/**", ".github/workflows/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Chave de assinatura
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/stormvr-mod.p12"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/stormvr-mod.p12" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Segredo KEYSTORE_BASE64 ausente: APK assinado com chave de teste (não atualiza por cima das versões assinadas)."
+          fi
+
+      - name: Compilar
+        working-directory: Source/android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: gradle --no-daemon assembleRelease
+
+      - name: Renomear
+        run: cp Source/android/app/build/outputs/apk/release/app-release.apk "StormVR-Mod-${{ github.run_number }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StormVR-Mod-apk
+          path: StormVR-Mod-*.apk
+
+      - name: Publicar em Releases
+        # só publica APK assinado com a chave do Mod (senão o celular não aceitaria as próximas atualizações)
+        if: env.KEYSTORE_FILE != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: StormVR Mod (build ${{ github.run_number }})
+          body: "APK compilado automaticamente a partir do commit ${{ github.sha }}. Baixe o arquivo .apk abaixo pelo celular."
+          files: StormVR-Mod-*.apk
+          make_latest: true

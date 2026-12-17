@@ -83,6 +83,10 @@ class StormSaberActivity : Activity() {
         setContentView(pane)
     }
 
+    // Joy-Con com giroscópio: botões e analógico vão para o ControllerHub (o tick acima lê de lá)
+    override fun dispatchKeyEvent(e: android.view.KeyEvent): Boolean = JoyCon.handleKey(e) || super.dispatchKeyEvent(e)
+    override fun dispatchGenericMotionEvent(e: android.view.MotionEvent): Boolean = JoyCon.handleMotion(e) || super.dispatchGenericMotionEvent(e)
+
     override fun onResume() { super.onResume(); lastMs = android.os.SystemClock.uptimeMillis(); yawRef = Float.NaN; head.start(); val p = Prefs(this); extras.apply(p); lookFixed = p.saberLookFixed; extras.recenter(); handler.post(tick) }
     override fun onPause() { handler.removeCallbacks(tick); head.stop(); extras.stop(); super.onPause() }
 }

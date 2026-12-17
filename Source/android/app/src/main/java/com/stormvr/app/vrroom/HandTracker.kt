@@ -170,6 +170,10 @@ class HandTracker(
     private var thread: Thread? = null
     private var landmarker: HandLandmarker? = null
     private var usingGpu = false
+    /** A GPU já falhou neste aparelho: nunca mais volta para ela (antes o ajuste automático voltava e o rastreamento morria). */
+    @Volatile private var gpuBroken = false
+    /** Landmarker perdido (falha ao recriar): tenta de novo a partir deste instante, em vez de desligar as mãos para sempre. */
+    private var retryAtNs = 0L
     @Volatile var wantHands = 1            // 1 = só uma mão (bem mais leve), 2 = duas mãos
     private var builtHands = 0
     private var switchTo: Delegate? = null
@@ -275,6 +279,19 @@ class HandTracker(
                     busy = false
                     if (!running) break
                 }
+                // perdeu o landmarker (GPU quebrou e a CPU também falhou uma vez): tenta recriar na CPU a cada 2 s
+                if (landmarker == null && st.handSource != 1 && System.nanoTime() >= retryAtNs) {
+                    try {
+                        landmarker = buildLandmarker(Delegate.CPU)
+                        usingGpu = false
+                        delegateName = "CPU (recuperado)"
+                        lastError = ""
+                        for (h in 0..1) { filters[h].reset(); priors[h].reset(); active[h] = false; conf[h] = 0 }
+                    } catch (t: Throwable) {
+                        lastError = "[recriar] ${t.javaClass.simpleName} ${t.message ?: ""}"
+                        retryAtNs = System.nanoTime() + 2_000_000_000L
+                    }
+                }
                 if (!sem.tryAcquire(200, java.util.concurrent.TimeUnit.MILLISECONDS)) continue
                 if (!running) break
                 val idx = synchronized(qLock) {
@@ -300,14 +317,20 @@ class HandTracker(
                     lastError = "[$phase] ${e.javaClass.simpleName} ${e.message ?: ""}"
                     Log.e("VRRoom", "erro nas mãos na fase $phase", e)
                     consecutiveErrors++
-                    if (usingGpu && consecutiveErrors >= 2) {
-                        // a GPU não está funcionando bem: troca para a CPU
+                    val limit = if (usingGpu) 2 else 15
+                    if (consecutiveErrors >= limit) {
+                        // GPU com problema: troca para a CPU e NÃO volta mais. CPU com erros seguidos: recria (estado interno ruim).
+                        if (usingGpu) gpuBroken = true
+                        benchPhase = 3
+                        switchTo = null
                         try { landmarker?.close() } catch (_: Throwable) {}
                         usingGpu = false
                         delegateName = "CPU (fallback)"
                         landmarker = try { buildLandmarker(Delegate.CPU) } catch (t: Throwable) { null }
                         consecutiveErrors = 0
-                        if (landmarker == null) running = false
+                        for (h in 0..1) { filters[h].reset(); priors[h].reset(); active[h] = false; conf[h] = 0 }
+                        // sem landmarker: o laço tenta recriar sozinho (antes desligava as mãos até reabrir a Sala)
+                        if (landmarker == null) retryAtNs = System.nanoTime() + 2_000_000_000L
                     }
                     if (!errorShown) {
                         errorShown = true
@@ -333,19 +356,37 @@ class HandTracker(
     private fun modelBuffer(): ByteBuffer? {
         val f = File(ctx.filesDir, MODEL_FILE)
         if (!(f.exists() && f.length() > 1_000_000L)) {
-            try {
-                onMessage("Baixando o modelo de mãos (~8 MB), só na primeira vez…")
-                val tmp = File(ctx.filesDir, "$MODEL_FILE.part")
-                val c = URL(MODEL_URL).openConnection() as HttpURLConnection
-                c.connectTimeout = 15000
-                c.readTimeout = 30000
-                c.inputStream.use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
-                if (tmp.length() < 1_000_000L) throw RuntimeException("arquivo incompleto")
-                tmp.renameTo(f)
-            } catch (e: Exception) {
+            // Normalmente o modelo já vem dentro do APK (o Gradle baixa na compilação). Isto é só o plano B.
+            onMessage("Baixando o modelo de mãos (~8 MB), só na primeira vez…")
+            var last: Exception? = null
+            for (attempt in 1..4) {
+                try {
+                    stage = "baixando (tentativa $attempt/4)…"
+                    val tmp = File(ctx.filesDir, "$MODEL_FILE.part")
+                    tmp.delete()
+                    val c = URL(MODEL_URL).openConnection() as HttpURLConnection
+                    c.instanceFollowRedirects = true
+                    c.connectTimeout = 20000
+                    c.readTimeout = 60000
+                    c.setRequestProperty("User-Agent", "StormVR")
+                    val code = c.responseCode
+                    if (code != 200) throw RuntimeException("HTTP $code")
+                    val expected = c.contentLengthLong
+                    c.inputStream.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 64 * 1024) } }
+                    if (tmp.length() < 1_000_000L || (expected > 0 && tmp.length() != expected)) throw RuntimeException("arquivo incompleto (${tmp.length()} bytes)")
+                    if (!tmp.renameTo(f)) { tmp.copyTo(f, overwrite = true); tmp.delete() }
+                    last = null
+                    break
+                } catch (e: Exception) {
+                    last = e
+                    Log.w("VRRoom", "download do modelo, tentativa $attempt", e)
+                    try { Thread.sleep(1500L * attempt) } catch (_: InterruptedException) { break }
+                }
+            }
+            if (last != null) {
                 stage = "FALHA no download"
-                lastError = "${e.javaClass.simpleName} ${e.message ?: ""}"
-                onMessage("Não consegui baixar o modelo de mãos. Coloque o arquivo hand_landmarker.task em app/src/main/assets/ (veja o LEIA-ME.txt).")
+                lastError = "${last.javaClass.simpleName} ${last.message ?: ""}"
+                onMessage("Não consegui baixar o modelo de mãos (${last.message}). Confira a internet e reabra a Sala, ou use um APK compilado com o modelo embutido.")
                 return null
             }
         }
@@ -373,7 +414,8 @@ class HandTracker(
 
     /** Recria o landmarker (troca de delegate GPU/CPU ou de 1 para 2 mãos). */
     private fun rebuild() {
-        val target = switchTo ?: (if (usingGpu) Delegate.GPU else Delegate.CPU)
+        var target = switchTo ?: (if (usingGpu) Delegate.GPU else Delegate.CPU)
+        if (target == Delegate.GPU && gpuBroken) target = Delegate.CPU
         try { landmarker?.close() } catch (_: Throwable) {}
         landmarker = null
         try {
@@ -381,17 +423,18 @@ class HandTracker(
             usingGpu = target == Delegate.GPU
             delegateName = if (usingGpu) "GPU" else "CPU"
         } catch (e: Throwable) {
+            if (target == Delegate.GPU) gpuBroken = true
             try {
                 landmarker = buildLandmarker(Delegate.CPU)
                 usingGpu = false
                 delegateName = "CPU"
             } catch (t: Throwable) {
                 lastError = "[rebuild] ${t.javaClass.simpleName} ${t.message ?: ""}"
-                running = false
+                retryAtNs = System.nanoTime() + 2_000_000_000L      // o laço tenta de novo; não desliga as mãos
             }
         }
         switchTo = null
-        for (h in 0..1) { filters[h].reset(); active[h] = false; conf[h] = 0; pinchState[h] = false }
+        for (h in 0..1) { filters[h].reset(); priors[h].reset(); active[h] = false; conf[h] = 0; pinchState[h] = false }
         benchSum = 0
         benchN = 0
     }
@@ -403,7 +446,8 @@ class HandTracker(
         when (benchPhase) {
             0 -> {
                 avg0 = avg
-                if (avg <= 28 || !USE_GPU) benchPhase = 3
+                // GPU já quebrou: não há o que comparar (voltar para ela é o que derrubava o rastreamento depois de alguns segundos)
+                if (avg <= 28 || !USE_GPU || gpuBroken) benchPhase = 3
                 else { switchTo = if (usingGpu) Delegate.CPU else Delegate.GPU; benchPhase = 1 }
             }
             1 -> {
@@ -429,6 +473,7 @@ class HandTracker(
                     delegateName = "GPU"
                     l
                 } catch (_: Throwable) {
+                    gpuBroken = true
                     usingGpu = false
                     delegateName = "CPU"
                     buildLandmarker(Delegate.CPU)
@@ -787,6 +832,14 @@ class HandTracker(
             }
         } else if (dets.size == 1) {
             val d = dets[0]
+            // calibração também com UMA mão (o modo padrão): mão bem no canto da imagem quase sempre é a daquele lado.
+            // Antes só calibrava com duas mãos, então no modo 1 mão o rótulo invertido do MediaPipe ficava errado para sempre (#11).
+            if (d.label.isNotEmpty() && abs(d.wristU - 0.5f) > 0.22f && d.score > 0.7f) {
+                val onLeft = d.wristU < 0.5f
+                val saysRight = d.label == "Right"
+                // na esquerda e rotulada "Right" (ou na direita e "Left") = rótulo invertido
+                swapVotes = (swapVotes + (if (onLeft == saysRight) 1 else -1)).coerceIn(-20, 20)
+            }
             val c = contSlot(d)
             slot[0] = if (c >= 0) c else {
                 val ls = labelSlot(d)
@@ -801,7 +854,9 @@ class HandTracker(
             seen[h] = true
             val d = dets[i]
             if (!active[h]) {
-                filters[h].reset(); pinchState[h] = false; vel[h].fill(0f)
+                // mão (re)aparecendo: esquece também os comprimentos de osso aprendidos (podiam ser da OUTRA mão ou de uma
+                // profundidade errada, e deformavam os dedos até a mão sumir — #9)
+                filters[h].reset(); priors[h].reset(); pinchState[h] = false; vel[h].fill(0f)
                 ratioOut[h] = 1f; closingS[h] = false; rvF[h] = 0f
                 conf[h] = 0; offCount[h] = 0
             }
@@ -864,12 +919,15 @@ class HandTracker(
             }
         }
 
-        val valid = BooleanArray(2) { active[it] && conf[it] >= 2 }
-        val pts = Array(2) { prevPts[it].copyOf() }
-        val vels = Array(2) { vel[it].copyOf() }
-        val pinch = BooleanArray(2) { valid[it] && pinchState[it] }
-        val ratios = FloatArray(2) { ratioOut[it] }
-        val closing = BooleanArray(2) { valid[it] && closingS[it] }
+        // "Inverter mãos" (opção da Sala): troca só na saída; a continuidade interna não muda
+        val sw = st.swapTrackedHands
+        fun src(i: Int) = if (sw) 1 - i else i
+        val valid = BooleanArray(2) { active[src(it)] && conf[src(it)] >= 2 }
+        val pts = Array(2) { prevPts[src(it)].copyOf() }
+        val vels = Array(2) { vel[src(it)].copyOf() }
+        val pinch = BooleanArray(2) { valid[it] && pinchState[src(it)] }
+        val ratios = FloatArray(2) { ratioOut[src(it)] }
+        val closing = BooleanArray(2) { valid[it] && closingS[src(it)] }
         val latNs = (System.nanoTime() - j.submitNs).coerceIn(0L, 400_000_000L)
         latest = HandsFrame(valid, pts, vels, pinch, ratios, closing, latNs, now)
         st.handState = if (valid[0] || valid[1]) 3 else 2

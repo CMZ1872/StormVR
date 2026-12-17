@@ -62,6 +62,7 @@ class VrState {
     @Volatile var handAim = 0         // 0 = olho -> pinça (alinhada), 1 = braço (amplificada)
     @Volatile var lite = false        // modo leve: menos resolução/detalhes, mais FPS
     @Volatile var twoHands = false    // rastrear 2 mãos (mais pesado) em vez de 1
+    @Volatile var swapTrackedHands = false  // força a troca esquerda <-> direita das mãos da câmera (se a calibração automática errar)
     @Volatile var handScale = 1f      // calibração do tamanho da mão (distância estimada)
     // Fonte das "mãos": 0 = mãos (MediaPipe), 1 = CONTROLE 6DoF COM BOLINHAS (celular-controle mostrando 5 bolinhas; ver DotDetector)
     @Volatile var handSource = 0

@@ -73,6 +73,8 @@ object ControllerHub {
         return "$r  |  $l"
     }
 
+    private var joyCon = false
+
     fun start(context: Context) {
         if (udp == null) {
             val u = ControllerUdp()
@@ -80,6 +82,7 @@ object ControllerHub {
             u.start()
         }
         BleController.start(context.applicationContext)
+        synchronized(this) { if (!joyCon) { joyCon = true; JoyCon.acquire(context) } }   // Joy-Con com giroscópio (Android 12+)
     }
 
     @Synchronized
@@ -87,6 +90,7 @@ object ControllerHub {
         udp?.shutdown()
         udp = null
         BleController.stop()
+        if (joyCon) { joyCon = false; JoyCon.release() }
         owner[0] = null; owner[1] = null
     }
 }

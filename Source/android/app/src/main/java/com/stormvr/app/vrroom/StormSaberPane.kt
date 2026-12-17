@@ -65,13 +65,49 @@ class StormSaberPane(ctx: Context) : FrameLayout(ctx) {
     private var HAND_X = 0.22f                 // lateral: cada mão fica HAND_X m para o seu lado
     private var HAND_Z = -0.30f                // altura em relação aos olhos
     private var AIM_GAIN = 1.7f                // ALCANCE: multiplica o ângulo do controle para os lados/cima/baixo (pistas laterais ficam ao alcance do pulso)
+    /** Atraso do áudio (s): fones Bluetooth tocam 0,1–0,3 s depois; sem compensar, os blocos chegam ANTES da batida que se ouve. */
+    private var AUDIO_LAT = 0f
     private val sabPrefs = ctx.getSharedPreferences("stormvr_saber", Context.MODE_PRIVATE)
     private fun loadSaberPrefs() {
         HAND_D = sabPrefs.getFloat("hand_d", 0.30f).coerceIn(0.10f, 1.2f); SABER_LEN = sabPrefs.getFloat("len", 1.80f).coerceIn(0.8f, 3.0f)
         HAND_X = sabPrefs.getFloat("hand_x", 0.22f).coerceIn(0.05f, 0.7f); HAND_Z = sabPrefs.getFloat("hand_z", -0.30f).coerceIn(-0.9f, 0.3f)
         AIM_GAIN = sabPrefs.getFloat("aim_gain", 1.7f).coerceIn(1.0f, 3.0f)
+        AUDIO_LAT = sabPrefs.getFloat("audio_lat", 0f).coerceIn(-0.3f, 0.6f)
     }
-    private fun saveSaberPrefs() { sabPrefs.edit().putFloat("hand_d", HAND_D).putFloat("len", SABER_LEN).putFloat("hand_x", HAND_X).putFloat("hand_z", HAND_Z).putFloat("aim_gain", AIM_GAIN).apply() }
+    private fun saveSaberPrefs() { sabPrefs.edit().putFloat("hand_d", HAND_D).putFloat("len", SABER_LEN).putFloat("hand_x", HAND_X).putFloat("hand_z", HAND_Z).putFloat("aim_gain", AIM_GAIN).putFloat("audio_lat", AUDIO_LAT).apply() }
+
+    // ---- velocidade do golpe por uma JANELA de ~60 ms (antes era a diferença de UM quadro: com o controle atualizando em outro
+    //      ritmo, vinha 0 num quadro e um pico no seguinte, e golpes bons eram recusados por "lâmina parada" ou direção errada)
+    private val HN = 16
+    private val hist = Array(2) { FloatArray(HN * 4) }          // anel de (tempo, x, y, z)
+    private val histN = IntArray(2)
+    private val histI = IntArray(2)
+    private var clock = 0f
+    private val sweepFrom = Array(2) { FloatArray(3) }         // ponta no quadro anterior (para o teste de varredura)
+    private val midTip = FloatArray(3)
+
+    private fun pushHist(i: Int, p: FloatArray) {
+        val h = hist[i]; val k = histI[i] * 4
+        h[k] = clock; h[k + 1] = p[0]; h[k + 2] = p[1]; h[k + 3] = p[2]
+        histI[i] = (histI[i] + 1) % HN
+        if (histN[i] < HN) histN[i]++
+    }
+
+    private fun velFromHist(i: Int, out: FloatArray) {
+        val n = histN[i]
+        if (n < 2) { out.fill(0f); return }
+        val h = hist[i]
+        val newest = ((histI[i] - 1 + HN) % HN) * 4
+        var j = 1; var k = newest
+        while (j < n) {
+            k = ((histI[i] - 1 - j + HN * 2) % HN) * 4
+            if (h[newest] - h[k] >= 0.06f) break
+            j++
+        }
+        val dt = h[newest] - h[k]
+        if (dt < 1e-3f) { out.fill(0f); return }
+        for (c in 0..2) out[c] = (h[newest + 1 + c] - h[k + 1 + c]) / dt
+    }
     private val lanes = floatArrayOf(-0.75f, -0.35f, 0.35f, 0.75f)
     private val layers = floatArrayOf(-0.70f, -0.20f, 0.30f)          // 0,9 / 1,4 / 1,9 m menos a altura dos olhos (1,6 m)
     private val colors = intArrayOf(Color.rgb(255, 28, 40), Color.rgb(0, 144, 255))   // Red.mat / Blue.mat (0 = esquerda vermelho, 1 = direita azul)
@@ -285,7 +321,8 @@ class StormSaberPane(ctx: Context) : FrameLayout(ctx) {
         try { menu.addView(ImageView(context).apply { setImageBitmap(BitmapFactory.decodeStream(context.assets.open("opensaber/Title.png"))); adjustViewBounds = true }, LinearLayout.LayoutParams((unit * 0.85f).toInt(), -2)) }
         catch (_: Throwable) { menu.addView(tv("STORMSABER", 0.08f, PURPLE)) }
         menu.addView(tv("Corte os blocos no ritmo da música", 0.026f, Color.argb(200, 220, 200, 255)).apply { setPadding(0, 0, 0, unit / 40) })
-        menu.addView(btn("▶   Jogar", true) { showSongs() })
+        // relê a pasta ao entrar: músicas importadas/baixadas enquanto o jogo estava aberto aparecem sem reiniciar
+        menu.addView(btn("▶   Jogar", true) { songs = try { SongLibrary.scan(context) } catch (_: Throwable) { songs }; if (songIdx >= songs.size) songIdx = 0; showSongs() })
         menu.addView(btn("⚙   Opções") { showOptions() })
         if (onQuit != null) menu.addView(btn("Sair") { onQuit?.invoke() })
     }
@@ -321,7 +358,8 @@ class StormSaberPane(ctx: Context) : FrameLayout(ctx) {
         row("Altura da mão", { HAND_Z }, { HAND_Z = it.coerceIn(-0.9f, 0.3f) }, 0.05f)
         row("Distância da mão", { HAND_D }, { HAND_D = it.coerceIn(0.10f, 1.2f) }, 0.05f)
         row("Alcance (ângulo ×)", { AIM_GAIN }, { AIM_GAIN = it.coerceIn(1.0f, 3.0f) }, 0.1f, " ×")
-        menu.addView(hRow(btn("Restaurar") { HAND_D = 0.30f; SABER_LEN = 1.80f; HAND_X = 0.22f; HAND_Z = -0.30f; AIM_GAIN = 1.7f; saveSaberPrefs(); showAdjust() }, btn("‹  Voltar") { showOptions() }))
+        row("Atraso do áudio (fone Bluetooth ≈ 0.20)", { AUDIO_LAT }, { AUDIO_LAT = it.coerceIn(-0.3f, 0.6f) }, 0.02f, " s")
+        menu.addView(hRow(btn("Restaurar") { HAND_D = 0.30f; SABER_LEN = 1.80f; HAND_X = 0.22f; HAND_Z = -0.30f; AIM_GAIN = 1.7f; AUDIO_LAT = 0f; saveSaberPrefs(); showAdjust() }, btn("‹  Voltar") { showOptions() }))
     }
 
     /** Escolha da música: capa grande, título, artista, níveis coloridos NA MESMA TELA e um único botão Jogar. */
@@ -329,7 +367,8 @@ class StormSaberPane(ctx: Context) : FrameLayout(ctx) {
         st = St.SONGS; stopGameAudio(); clearMenu()
         if (songs.isEmpty()) {
             menu.addView(tv("Nenhuma música encontrada", 0.045f, PURPLE))
-            menu.addView(tv("Baixe músicas do BeatSaver / BeastSaber e coloque (pasta ou .zip) em:\nAndroid/data/com.stormvr.app/files/Playlists/", 0.026f).apply { setPadding(0, unit / 40, 0, unit / 40) })
+            menu.addView(tv("Fora do VR: Configurações › Sala VR › StormSaber › “Importar músicas (.zip)” ou “Baixar do BeatSaver”.\n" +
+                "(Ou copie a pasta/.zip para Android/data/${context.packageName}/files/Playlists/)", 0.026f).apply { setPadding(0, unit / 40, 0, unit / 40) })
             menu.addView(hRow(btn("Atualizar lista", true) { songs = try { SongLibrary.scan(context) } catch (_: Throwable) { emptyList() }; showSongs() }, btn("‹  Voltar") { showTitle() }))
             return
         }
@@ -515,20 +554,28 @@ class StormSaberPane(ctx: Context) : FrameLayout(ctx) {
     private fun step(dt: Float) {
         if (st != St.PLAY) return
         synchronized(this) {
-            for (i in 0..1) {                                                            // velocidade da ponta
-                if (active[i] && hasPrev[i]) for (k in 0..2) vel[i][k] = (tip[i][k] - prevTip[i][k]) / dt
-                else { vel[i][0] = 0f; vel[i][1] = 0f; vel[i][2] = 0f }
-                if (active[i]) { System.arraycopy(tip[i], 0, prevTip[i], 0, 3); hasPrev[i] = true }
+            clock += dt
+            for (i in 0..1) {                                                            // velocidade da ponta (janela de ~60 ms)
+                if (active[i]) {
+                    System.arraycopy(if (hasPrev[i]) prevTip[i] else tip[i], 0, sweepFrom[i], 0, 3)
+                    pushHist(i, tip[i])
+                    velFromHist(i, vel[i])
+                    System.arraycopy(tip[i], 0, prevTip[i], 0, 3); hasPrev[i] = true
+                } else {
+                    vel[i][0] = 0f; vel[i][1] = 0f; vel[i][2] = 0f
+                    histN[i] = 0
+                }
             }
         }
         // relógio da música (preload de 1,1 s antes do áudio, como o BeatsPreloadTime do original)
         if (!audioStarted) {
             preload += dt; T = preload - ANTIC
-            if (preload >= ANTIC && audioReady) { audioStarted = true; T = 0f; try { game?.start() } catch (_: Throwable) { } ; if (game == null) { audioDone = false } }
+            if (preload >= ANTIC && audioReady) { audioStarted = true; T = if (game != null) -AUDIO_LAT else 0f; try { game?.start() } catch (_: Throwable) { } ; if (game == null) { audioDone = false } }
         } else {
             T += dt
             val g = game
-            if (g != null && !audioDone) try { if (g.isPlaying) T += (g.currentPosition / 1000f - T) * 0.2f } catch (_: Throwable) { }
+            // o que se OUVE agora é a posição do player menos o atraso da saída de áudio (ajuste "Atraso do áudio")
+            if (g != null && !audioDone) try { if (g.isPlaying) T += (g.currentPosition / 1000f - AUDIO_LAT - T) * 0.2f } catch (_: Throwable) { }
             if (g == null && noteI >= notes.size && T > (notes.lastOrNull()?.t ?: 0f) + 2f && !audioDone) { audioDone = true; doneAtMs = SystemClock.uptimeMillis() }
         }
         // surgimento: a nota nasce ANTIC segundos antes da sua batida
@@ -547,7 +594,15 @@ class StormSaberPane(ctx: Context) : FrameLayout(ctx) {
             if (c.d < HAND_D + SABER_LEN + 1.0f && c.d > MISS_D) for (i in 0..1) {
                 if (!active[i] || (i == 0 && !twoSabers)) continue
                 if (twoSabers && i != c.color) continue                                   // cor errada: atravessa (camada/Layer do original)
-                if (!segBox(hand[i], tip[i], c.x, c.d, c.z, CUBE / 2 + 0.20f, 0.75f, CUBE / 2 + 0.20f)) continue          // caixa de acerto generosa (assistência de mira)
+                // caixa de acerto generosa (assistência de mira). Também testa a lâmina no MEIO do movimento desde o quadro anterior:
+                // num golpe rápido a ponta pulava por cima do bloco entre dois quadros e o corte não contava.
+                val hx = CUBE / 2 + 0.20f; val hz = CUBE / 2 + 0.20f
+                var touched = segBox(hand[i], tip[i], c.x, c.d, c.z, hx, 0.75f, hz)
+                if (!touched) {
+                    for (k in 0..2) midTip[k] = (sweepFrom[i][k] + tip[i][k]) * 0.5f
+                    touched = segBox(hand[i], midTip, c.x, c.d, c.z, hx, 0.75f, hz)
+                }
+                if (!touched) continue
                 val vx = vel[i][0]; val vz = vel[i][2]; val sp = hypot(vx, vz)
                 if (sp < 0.25f) continue                                                  // só a lâmina PARADA (tremor do 3DoF) não corta: não precisa de movimento rápido
                 var dirQ = 1f

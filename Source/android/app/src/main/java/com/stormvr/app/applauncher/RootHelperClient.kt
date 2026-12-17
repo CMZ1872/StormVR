@@ -37,12 +37,27 @@ class RootHelperClient(private val apkPath: String) {
     @Synchronized
     fun ensureStarted(): String? {
         if (alive) return null
-        val rootErr = startRoot()
+        // Shizuku PRIMEIRO quando já está autorizado: é instantâneo. Antes tentava o su antes e, em aparelho sem root
+        // mas com um "su" esquecido no sistema, ficava 25 s esperando até cair no Shizuku.
+        val shizukuReady = com.stormvr.app.shizuku.ShizukuManager.isReady()
+        var sErr: String? = null
+        if (shizukuReady) {
+            sErr = startShizuku()
+            if (sErr == null) return null
+        }
+        val rootErr = if (suPresent()) startRoot() else "sem root (su não encontrado)"
         if (rootErr == null) return null
-        // sem root (ou root negado): tenta o Shizuku (Android 11+, depuração sem fio)
-        val sErr = startShizuku()
-        if (sErr == null) return null
+        if (!shizukuReady) {
+            sErr = startShizuku()            // devolve o motivo (não instalado / não iniciado / não autorizado)
+            if (sErr == null) return null
+        }
         return "$rootErr | Shizuku: $sErr"
+    }
+
+    /** Há um binário su no aparelho? (sem isso nem tenta o root, que só faria esperar.) */
+    private fun suPresent(): Boolean {
+        val dirs = (System.getenv("PATH") ?: "").split(':') + listOf("/system/bin", "/system/xbin", "/sbin", "/su/bin", "/debug_ramdisk", "/data/adb/ksu/bin", "/data/adb/magisk")
+        return dirs.any { it.isNotEmpty() && java.io.File(it, "su").exists() }
     }
 
     private fun startShizuku(): String? {

@@ -30,11 +30,18 @@ class HandPrior {
 
     /** [p] = 63 floats (21 pontos). [reliable] = mão aberta e bem detectada (só aí os comprimentos são aprendidos). Altera [p] no lugar. */
     fun enforce(p: FloatArray, reliable: Boolean) {
+        for (i in p.indices) if (p[i].isNaN() || p[i].isInfinite()) return        // quadro estragado: não aprende nem corrige
         if (reliable) {
+            // depois de aprender, só aceita medidas parecidas (±35%) e aprende devagar: um quadro com profundidade errada
+            // não pode mais "esticar" os ossos e deformar os dedos para sempre
+            val rate = if (learned < 30) 0.08f else 0.015f
             for (c in chains.indices) for (k in 0 until 4) {
                 val l = dist(p, chains[c][k], chains[c][k + 1])
                 if (l < 0.005f || l > 0.15f) continue
-                len[c][k] = if (len[c][k] == 0f) l else len[c][k] + (l - len[c][k]) * 0.05f
+                val cur = len[c][k]
+                if (cur == 0f) { len[c][k] = l; continue }
+                if (learned >= 8 && (l < cur * 0.65f || l > cur * 1.35f)) continue
+                len[c][k] = cur + (l - cur) * rate
             }
             if (learned < 1000) learned++
         }

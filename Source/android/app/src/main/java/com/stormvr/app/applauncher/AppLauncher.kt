@@ -90,6 +90,7 @@ class AppLauncher(private val activity: Activity) {
                 sessionBusy = false
                 if (released) return
                 val v = report.verdict ?: Verdict.ERROR
+                addHelpIfNeeded(report, v)
                 lastReport = report
                 windows.setState(w.id, stateFor(v), v.short)
                 if (!v.ok && v != Verdict.STARTED_NO_FRAMES && v != Verdict.STARTED_BLANK) {
@@ -104,6 +105,19 @@ class AppLauncher(private val activity: Activity) {
         sessionBusy = true
         preview = null
         s.start()
+    }
+
+    /** Há um caminho que o Android aceita (Shizuku autorizado, root ou helper já rodando)? Só então dá para abrir apps de terceiros. */
+    fun privilegedAvailable(): Boolean =
+        rootClient?.isAlive == true || com.stormvr.app.shizuku.ShizukuManager.isReady() ||
+            listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su").any { java.io.File(it).exists() }
+
+    /** Falhou por falta de privilégio: o relatório ganha o passo a passo para liberar. */
+    private fun addHelpIfNeeded(report: LaunchReport, v: Verdict) {
+        if (v == Verdict.BLOCKED_BY_SYSTEM || v == Verdict.DENIED || v == Verdict.ROOT_UNAVAILABLE || v == Verdict.FELL_BACK_TO_MAIN_DISPLAY) {
+            report.add("")
+            for (l in PrivilegeHelp.STEPS) report.add(l)
+        }
     }
 
     private fun stateFor(v: Verdict): AppRunState = when (v) {
@@ -184,6 +198,7 @@ class AppLauncher(private val activity: Activity) {
         sessionBusy = false
         if (released) return
         val v = report.verdict ?: Verdict.ERROR
+        addHelpIfNeeded(report, v)
         lastReport = report
         windows.setState(wid, stateFor(v), v.short)
         if (v != Verdict.ROOT_RUNNING && v != Verdict.ROOT_UNVERIFIED) {

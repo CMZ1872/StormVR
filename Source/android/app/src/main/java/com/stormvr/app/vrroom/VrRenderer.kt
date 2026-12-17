@@ -428,6 +428,10 @@ class VrRenderer(
     @Volatile var arErr = ""
     @Volatile var camErr = ""
 
+    /** Matriz olho -> cena do último quadro desenhado (só rotação do giroscópio + extras). Lida pela câmera Camera2 (mãos sem ARCore). */
+    private val eyeToSceneSnap = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    fun copyEyeToScene(out: FloatArray) { synchronized(eyeToSceneSnap) { System.arraycopy(eyeToSceneSnap, 0, out, 0, 16) } }
+
     // fundo "câmera" (passthrough)
     @Volatile private var bgReady = false
     private val bgNdc = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
@@ -970,6 +974,7 @@ class VrRenderer(
         }
         Matrix.translateM(view, 0, -dsx, -dsy, -dsz)
         st.gaze[0] = -view[2]; st.gaze[1] = -view[6]; st.gaze[2] = -view[10]     // para onde a cabeça aponta (clique por olhar)
+        synchronized(eyeToSceneSnap) { Matrix.invertM(eyeToSceneSnap, 0, view, 0) }   // para a câmera sem ARCore (outra thread)
         publishHeadPose(dsx, dsy, dsz, st.sixDof && haveRaw && haveRaw0)
 
         updateHands()
