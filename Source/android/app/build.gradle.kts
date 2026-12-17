@@ -16,6 +16,8 @@ android {
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toInt()
         versionCode = 600 + run
         versionName = "0.6-mod" + (if (run > 0) ".$run" else "")
+        // só processadores de celular ARM: tira as bibliotecas x86 (emulador/PC) do OpenCV/LiteRT/MediaPipe e encolhe muito o APK
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     // Assinatura própria (segredos KEYSTORE_BASE64 / KEYSTORE_PASSWORD no GitHub). Sem ela, usa a chave de teste do PC.
     val ksFile = System.getenv("KEYSTORE_FILE")?.let { file(it) }
